@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fluchten richten – Architekturfoto entzerren</title>
+<style>
+:root{--bg:#f4f4f2;--fg:#1c1c1a;--card:#fff;--bd:#d8d8d4;--ac:#2a6df4;--mut:#6b6b66;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#161615;--fg:#ececea;--card:#222220;--bd:#3a3a37;--ac:#6b9bff;--mut:#9a9a94;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.45 system-ui,Segoe UI,sans-serif;padding:16px}
+h1{font-size:20px;margin:0 0 4px}
+p.hint{color:var(--mut);margin:0 0 12px;max-width:80ch}
+#drop{border:2px dashed var(--bd);border-radius:10px;padding:28px;text-align:center;cursor:pointer;background:var(--card)}
+#drop.over{border-color:var(--ac)}
+#drop.small{padding:8px;margin-bottom:12px}
+#app{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:900px){#app{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:10px;padding:10px;min-width:0}
+.card h2{font-size:13px;margin:0 0 8px;color:var(--mut);font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+canvas{display:block;max-width:100%}
+#view{touch-action:none;cursor:crosshair;margin:auto}
+.wrap{position:relative;display:inline-block;max-width:100%}
+#pv{max-width:100%;height:auto;background:repeating-conic-gradient(#8884 0 25%,#0000 0 50%) 0 0/16px 16px}
+#grid{position:absolute;inset:0;pointer-events:none;display:none;background-image:linear-gradient(#ff2d5588 1px,transparent 1px),linear-gradient(90deg,#ff2d5588 1px,transparent 1px);background-size:10% 10%}
+.row{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-top:10px}
+label{display:flex;gap:6px;align-items:center}
+button,select{font:inherit;padding:6px 12px;border-radius:7px;border:1px solid var(--bd);background:var(--card);color:var(--fg);cursor:pointer}
+button.p{background:var(--ac);border-color:var(--ac);color:#fff}
+#info{color:var(--mut);font-size:13px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>Fluchten richten</h1>
+<p class="hint">Foto laden, die vier Eckpunkte auf die Ecken einer Fläche setzen, die in Wirklichkeit rechteckig ist (Fassade, Fensterachsen, Türrahmen). Die Punkte dürfen auch außerhalb des Bildes liegen. Das Ergebnis wird entzerrt und automatisch auf den größten Bereich ohne Leerflächen zugeschnitten. Alles läuft lokal im Browser, es wird nichts hochgeladen.</p>
+
+<div id="drop">Foto hierher ziehen, einfügen (Strg+V) oder klicken zum Auswählen
+  <input type="file" id="file" accept="image/*" hidden>
+</div>
+
+<div id="app" hidden>
+  <div class="card" id="left">
+    <h2>1 · Eckpunkte setzen</h2>
+    <canvas id="view"></canvas>
+    <div class="row"><button id="reset">Zurücksetzen</button><span id="info"></span></div>
+  </div>
+  <div class="card">
+    <h2>2 · Ergebnis</h2>
+    <div class="wrap"><canvas id="pv"></canvas><div id="grid"></div></div>
+    <div class="row">
+      <label><input type="checkbox" id="crop" checked> Leerflächen automatisch abschneiden</label>
+      <label><input type="checkbox" id="gridc"> Hilfsgitter</label>
+    </div>
+    <div class="row">
+      <label>Höhe/Breite-Korrektur <input type="range" id="asp" min="0.5" max="2" step="0.01" value="1"> <span id="aspv">1.00</span></label>
+    </div>
+    <div class="row">
+      <label>Max. Kantenlänge
+        <select id="max"><option value="3000">3000 px</option><option value="4000">4000 px</option><option value="6000" selected>6000 px</option><option value="8000">8000 px</option></select>
+      </label>
+      <button class="p" id="dlp">PNG speichern</button>
+      <button id="dlj">JPG speichern</button>
+    </div>
+  </div>
+</div>
+
+<script>
+const $=s=>document.querySelector(s);
+const view=$('#view'),vctx=view.getContext('2d'),pv=$('#pv'),pctx=pv.getContext('2d');
+let img,src,srcData,pts=[],sc=1,drag=-1,fname='foto',pending=false,cropN=[0,0,1,1];
+const PAD=40,HR=11;
+
+/* ---------- Laden ---------- */
+const drop=$('#drop'),fi=$('#file');
+drop.onclick=()=>fi.click();
+fi.onchange=()=>fi.files[0]&&load(fi.files[0]);
+['dragover','dragenter'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.add('over')}));
+['dragleave','drop'].forEach(e=>drop.addEventListener(e,ev=>{ev.preventDefault();drop.classList.remove('over')}));
+drop.addEventListener('drop',ev=>{const f=ev.dataTransfer.files[0];f&&load(f)});
+addEventListener('paste',ev=>{const f=[...ev.clipboardData.files].find(f=>f.type.startsWith('image/'));f&&load(f)});
+addEventListener('dragover',e=>e.preventDefault());
+addEventListener('drop',e=>{e.preventDefault();const f=e.dataTransfer.files[0];f&&f.type.startsWith('image/')&&load(f)});
+
+function load(file){
+  fname=(file.name||'foto').replace(/\.[^.]+$/,'');
+  const im=new Image();
+  im.onload=()=>{
+    img=im;
+    src=document.createElement('canvas');src.width=im.naturalWidth;src.height=im.naturalHeight;
+    const c=src.getContext('2d',{willReadFrequently:true});c.drawImage(im,0,0);
+    srcData=c.getImageData(0,0,src.width,src.height);
+    resetPts();
+    $('#app').hidden=false;drop.classList.add('small');drop.firstChild.textContent='Anderes Foto laden …';
+    fit();
+  };
+  im.onerror=()=>alert('Bild konnte nicht geladen werden.');
+  im.src=URL.createObjectURL(file);
+}
+function resetPts(){const w=src.width,h=src.height,m=.03;pts=[[w*m,h*m],[w*(1-m),h*m],[w*(1-m),h*(1-m)],[w*m,h*(1-m)]];schedule()}
+$('#reset').onclick=()=>{resetPts();draw()};
+
+/* ---------- Eckpunkt-Ansicht ---------- */
+function fit(){
+  const bw=$('#left').clientWidth-22;
+  sc=Math.min((bw-2*PAD)/src.width,(innerHeight*.72-2*PAD)/src.height);
+  view.width=Math.round(src.width*sc+2*PAD);view.height=Math.round(src.height*sc+2*PAD);
+  draw();
+}
+addEventListener('resize',()=>img&&fit());
+const toV=p=>[p[0]*sc+PAD,p[1]*sc+PAD];
+function draw(){
+  vctx.clearRect(0,0,view.width,view.height);
+  vctx.fillStyle='#8883';vctx.fillRect(0,0,view.width,view.height);
+  vctx.drawImage(img,PAD,PAD,src.width*sc,src.height*sc);
+  const v=pts.map(toV);
+  vctx.lineWidth=2;vctx.strokeStyle='#ff2d55';vctx.beginPath();
+  v.forEach((p,i)=>i?vctx.lineTo(...p):vctx.moveTo(...p));vctx.closePath();vctx.stroke();
+  v.forEach((p,i)=>{vctx.beginPath();vctx.arc(p[0],p[1],HR,0,7);vctx.fillStyle='#ff2d5599';vctx.fill();vctx.stroke();});
+  $('#info').textContent=src.width+' × '+src.height+' px';
+}
+function ptr(e){const r=view.getBoundingClientRect();return [(e.clientX-r.left)*view.width/r.width,(e.clientY-r.top)*view.height/r.height]}
+view.addEventListener('pointerdown',e=>{
+  const [x,y]=ptr(e);let best=-1,bd=1e9;
+  pts.map(toV).forEach((p,i)=>{const d=Math.hypot(p[0]-x,p[1]-y);if(d<bd){bd=d;best=i}});
+  if(bd<30){drag=best;view.setPointerCapture(e.pointerId)}
+});
+view.addEventListener('pointermove',e=>{
+  if(drag<0)return;const [x,y]=ptr(e);
+  pts[drag]=[Math.max(-PAD/sc,Math.min(src.width+PAD/sc,(x-PAD)/sc)),Math.max(-PAD/sc,Math.min(src.height+PAD/sc,(y-PAD)/sc))];
+  draw();schedule();
+});
+view.addEventListener('pointerup',()=>drag=-1);
+
+/* ---------- Mathematik ---------- */
+function homog(d,s){ // löst H mit s = H(d)
+  const A=[];
+  for(let i=0;i<4;i++){const[x,y]=d[i],[u,v]=s[i];
+    A.push([x,y,1,0,0,0,-x*u,-y*u,u]);A.push([0,0,0,x,y,1,-x*v,-y*v,v]);}
+  for(let i=0;i<8;i++){
+    let m=i;for(let r=i+1;r<8;r++)if(Math.abs(A[r][i])>Math.abs(A[m][i]))m=r;
+    [A[i],A[m]]=[A[m],A[i]];
+    for(let r=0;r<8;r++){if(r===i)continue;const f=A[r][i]/A[i][i];for(let c=i;c<9;c++)A[r][c]-=f*A[i][c];}
+  }
+  return A.map((r,i)=>r[8]/r[i]);
+}
+function size(){
+  const d=(a,b)=>Math.hypot(pts[a][0]-pts[b][0],pts[a][1]-pts[b][1]);
+  return [(d(0,1)+d(3,2))/2,(d(0,3)+d(1,2))/2*parseFloat($('#asp').value)];
+}
+function warp(maxSide){
+  let [W,H]=size();const k=Math.min(1,maxSide/Math.max(W,H));
+  W=Math.max(2,Math.round(W*k));H=Math.max(2,Math.round(H*k));
+  const h=homog([[0,0],[W,0],[W,H],[0,H]],pts);
+  const out=new ImageData(W,H),od=out.data,sd=srcData.data,sw=src.width,sh=src.height;
+  for(let y=0;y<H;y++)for(let x=0;x<W;x++){
+    const X=x+.5,Y=y+.5,w=h[6]*X+h[7]*Y+1;
+    const u=(h[0]*X+h[1]*Y+h[2])/w-.5,v=(h[3]*X+h[4]*Y+h[5])/w-.5;
+    if(u<-.5||v<-.5||u>sw-.5||v>sh-.5)continue;
+    const x0=Math.floor(u),y0=Math.floor(v),fx=u-x0,fy=v-y0;
+    const xa=Math.max(0,x0),xb=Math.min(sw-1,x0+1),ya=Math.max(0,y0),yb=Math.min(sh-1,y0+1);
+    const i00=(ya*sw+xa)*4,i10=(ya*sw+xb)*4,i01=(yb*sw+xa)*4,i11=(yb*sw+xb)*4,o=(y*W+x)*4;
+    for(let c=0;c<4;c++)od[o+c]=(sd[i00+c]*(1-fx)+sd[i10+c]*fx)*(1-fy)+(sd[i01+c]*(1-fx)+sd[i11+c]*fx)*fy;
+  }
+  return out;
+}
+function autoCrop(im){ // größtes Rechteck ohne transparente Randpixel (greedy)
+  const W=im.width,H=im.height,a=im.data;
+  let l=0,t=0,r=W-1,b=H-1;
+  const bad=(x,y)=>a[(y*W+x)*4+3]<250;
+  while(l<r&&t<b){
+    let ct=0,cb=0,cl=0,cr=0;
+    for(let x=l;x<=r;x++){if(bad(x,t))ct++;if(bad(x,b))cb++;}
+    for(let y=t;y<=b;y++){if(bad(l,y))cl++;if(bad(r,y))cr++;}
+    const m=Math.max(ct,cb,cl,cr);if(!m)break;
+    if(m===ct)t++;else if(m===cb)b--;else if(m===cl)l++;else r--;
+  }
+  return [l,t,r+1,b+1];
+}
+
+/* ---------- Vorschau ---------- */
+function schedule(){if(!pending){pending=true;requestAnimationFrame(()=>{pending=false;preview()})}}
+function preview(){
+  if(!src)return;
+  const im=warp(900);
+  let c=[0,0,im.width,im.height];
+  if($('#crop').checked){c=autoCrop(im);c=[c[0]+1,c[1]+1,c[2]-1,c[3]-1];if(c[2]<=c[0]||c[3]<=c[1])c=[0,0,im.width,im.height]}
+  cropN=[c[0]/im.width,c[1]/im.height,c[2]/im.width,c[3]/im.height];
+  const t=document.createElement('canvas');t.width=im.width;t.height=im.height;t.getContext('2d').putImageData(im,0,0);
+  pv.width=c[2]-c[0];pv.height=c[3]-c[1];
+  pctx.clearRect(0,0,pv.width,pv.height);
+  pctx.drawImage(t,c[0],c[1],pv.width,pv.height,0,0,pv.width,pv.height);
+}
+$('#crop').onchange=schedule;
+$('#asp').oninput=e=>{$('#aspv').textContent=(+e.target.value).toFixed(2);schedule()};
+$('#gridc').onchange=e=>$('#grid').style.display=e.target.checked?'block':'none';
+
+/* ---------- Export ---------- */
+function save(type){
+  const im=warp(+$('#max').value);
+  const t=document.createElement('canvas');t.width=im.width;t.height=im.height;t.getContext('2d').putImageData(im,0,0);
+  const x0=Math.round(cropN[0]*im.width),y0=Math.round(cropN[1]*im.height);
+  const w=Math.max(1,Math.round(cropN[2]*im.width)-x0),h=Math.max(1,Math.round(cropN[3]*im.height)-y0);
+  const o=document.createElement('canvas');o.width=w;o.height=h;
+  const oc=o.getContext('2d');
+  if(type==='image/jpeg'){oc.fillStyle='#fff';oc.fillRect(0,0,w,h)}
+  oc.drawImage(t,x0,y0,w,h,0,0,w,h);
+  o.toBlob(b=>{const a=document.createElement('a');a.href=URL.createObjectURL(b);
+    a.download=fname+'_entzerrt.'+(type==='image/png'?'png':'jpg');a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)},type,.95);
+}
+$('#dlp').onclick=()=>save('image/png');
+$('#dlj').onclick=()=>save('image/jpeg');
+</script>
+</body>
+</html>
